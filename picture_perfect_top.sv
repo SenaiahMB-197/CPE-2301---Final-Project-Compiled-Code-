@@ -1,167 +1,149 @@
-`timescale 1ns / 1ps
-//////////////////////////////////////////////////////////////////////////////////
-// Module Name: main_fsm
-// Changes from the original (everything else is unchanged):
-//   1. SELECT_FILTER: BTND now goes back to SELECT_PKG (was a duplicate,
-//      unreachable btn_c branch).
-//   2. Retake: go_recapture now requires retake_used == 0 (it was == 1, so a
-//      retake could never start). Pressing BTNL in REVIEW with a valid
-//      sw_photo sets retake_used and loads photo_num with the chosen photo.
-//      sw_photo = 0 or a photo beyond the package size is ignored.
-//////////////////////////////////////////////////////////////////////////////////
+// -----------------------------------------------------------------------------
+// picture_perfect_top.sv  --  Picture Perfect photo booth (Basys 3)
+// Wires together: debouncer, timers, main_fsm, credit_logic, led_logic,
+// seven_seg_driver.  Port names match basys3.xdc and the real main_fsm.sv.
+//
+// Controls: SW[15] = synchronous reset, SW[3:0] = dollars to add (BTNU),
+//           SW[1:0] = which photo to retake, BTNL/BTNR = choose package/filter,
+//           BTNC = confirm, BTND = cancel / back.
+// -----------------------------------------------------------------------------
+module picture_perfect_top #(
+    parameter int CLOCK_HZ        = 100_000_000,   // board clock; use small values in simulation
+    parameter int DEBOUNCE_CYCLES = 1_000_000      // ~10 ms at 100 MHz
+)(
+    input  logic        clk,
+    input  logic [15:0] sw,
+    input  logic        btnU,
+    input  logic        btnL,
+    input  logic        btnR,
+    input  logic        btnC,
+    input  logic        btnD,
 
-module main_fsm(
-input clk,
-input rst,
-input btn_u, btn_l, btn_r, btn_c, btn_d,
-input timeout,
-input enough, 
-input has_change,
-input [1:0] sw_photo, //picks which photo to retake
+    output logic [15:0] led,
+    output logic [6:0]  seg,
+    output logic        dp,
+    output logic [3:0]  an
+);
 
-output reg [3:0] state,
-output add,
-output refund,
-output clear, 
-output reg package_sel, // 0=1 photo at 4 dollars and 1 = 3 photos at 8 dollars 
-output reg filter_sel, // 0= black and white 1= color
-output timer_start,
-output reg [4:0] limit,
-output reg retake_used,
-output reg [1:0] photo_num
+    // ---------------- switch synchronizer (SW are asynchronous) ----------------
+    logic [15:0] sw_s0, sw_s1;
+    always_ff @(posedge clk) begin
+        sw_s0 <= sw;
+        sw_s1 <= sw_s0;
+    end
+
+    logic       rst;
+    logic [3:0] sw_amount;
+    logic [1:0] sw_photo;
+
+    assign rst       = sw_s1[15];
+    assign sw_amount = sw_s1[3:0];
+    assign sw_photo  = sw_s1[1:0];
+
+    // ---------------- button conditioning ----------------
+    // index: 0 = BTNU, 1 = BTNL, 2 = BTNR, 3 = BTNC, 4 = BTND
+    logic [4:0] btn_level;   // debounced levels (not needed by the FSM)
+    logic [4:0] btn_pulse;   // one-clock pulse per press
+
+    debouncer #(
+        .clock_cycles(DEBOUNCE_CYCLES)
+    ) u_debouncer (
+        .clk         (clk),
+        .reset       (rst),
+        .btn_in      ({btnD, btnC, btnR, btnL, btnU}),
+        .btn_pressed (btn_level),
+        .btn_pulse   (btn_pulse)
     );
-    
-//nicknames 
-localparam [3:0] 
-    SELECT_PKG = 4'b0000,
-    SELECT_FILTER = 4'b0001,
-    PAYMENT = 4'b0010,
-    INSUFFICIENT = 4'b0011,
-    REFUND = 4'b0100,
-    COUNTDOWN = 4'b0101,
-    CAPTURE = 4'b0110,
-    REVIEW = 4'b0111,
-    RECAPTURE = 4'b1000,
-    PRINT = 4'b1001,
-    CHANGE = 4'b1010,
-    DONE = 4'b1011;
 
-wire [1:0] last_photo = package_sel ? 2'd3 : 2'd1;
+    // ---------------- shared signals ----------------
+    logic [3:0] state;
 
-// retake only allowed once, and only for a photo that exists (1..last_photo)
-wire valid_photo = (sw_photo != 2'd0) && (sw_photo <= last_photo);
-wire go_recapture = (state == REVIEW) && btn_l && !retake_used && valid_photo && !btn_c && !timeout;
+    // main_fsm -> credit_logic
+    logic       add;
+    logic       clear;
+    logic       package_sel;      // 0 = 1 photo ($4), 1 = 3 photos ($8)
 
+    // credit_logic -> main_fsm / display
+    logic       enough;
+    logic       has_change;
+    logic [6:0] dollars, needed, change;
 
-reg [3:0] next_state;
-always @(*) begin
-    next_state=state;
+    // timers <-> main_fsm / display
+    logic       timer_start;
+    logic [4:0] limit;
+    logic       timeout;
+    logic [4:0] time_left;
 
-case(state)
-    SELECT_PKG:
-        if (btn_c) next_state = SELECT_FILTER;
-       
-    SELECT_FILTER:
-        if (btn_c) next_state = PAYMENT; //next step
-        else if (btn_d) next_state = SELECT_PKG; // back-step
-        
-    PAYMENT:
-        if (btn_d || timeout) next_state = REFUND;  //the user either canceled or 20 s ran out
-        else if (btn_c) next_state =  enough ? COUNTDOWN : INSUFFICIENT;
-    
-    INSUFFICIENT:
-        if (btn_d || timeout) next_state = REFUND; 
-        else if (btn_u) next_state = PAYMENT; //added money so try again
-        
-    REFUND:
-        if (timeout) next_state = SELECT_PKG; // after 3 s
-       
-    COUNTDOWN:
-        if (timeout) next_state = CAPTURE; // 3 second countdown
-        
-    CAPTURE:
-        if (timeout) begin //1 sec flash
-        if (retake_used) next_state = PRINT; //that was the retake
-        else if (photo_num == last_photo) next_state = REVIEW; //that was the last photo
-        else next_state = COUNTDOWN; //more photos to go
-        end
-    
-    REVIEW:
-    if (btn_c || timeout) next_state = PRINT;
-    else if (go_recapture) next_state = RECAPTURE;
-    
-    RECAPTURE:
-    if (timeout) next_state = COUNTDOWN;
-    
-    PRINT:
-    if (timeout) next_state = has_change ? CHANGE : DONE;
+    // ---------------- timers ----------------
+    timers #(
+        .CLOCK_HZ(CLOCK_HZ)
+    ) u_timers (
+        .clk         (clk),
+        .reset       (rst),
+        .timer_start (timer_start),
+        .limit       (limit),
+        .tick        (),                 // not needed at top level
+        .timeout     (timeout),
+        .time_left   (time_left)
+    );
 
-    CHANGE:
-    if (timeout) next_state =  DONE;
-    
-    DONE:
-    if (timeout) next_state = SELECT_PKG;
-    
-    default:
-    next_state = SELECT_PKG;
-    endcase
-end
-    
-always @(posedge clk) begin
-    if (rst) begin
-    state <= SELECT_PKG;
-    package_sel <= 1'b0;
-    filter_sel <= 1'b0;
-    photo_num <= 2'd1;
-    retake_used <=1'b0;
-end else begin 
+    // ---------------- credit logic ----------------
+    credit_logic u_credit (
+        .clk        (clk),
+        .rst        (rst),
+        .add        (add),
+        .clear      (clear),
+        .pkg_three  (package_sel),
+        .sw_amt     (sw_amount),
+        .dollars    (dollars),
+        .needed     (needed),
+        .change     (change),
+        .enough     (enough),
+        .has_change (has_change)
+    );
 
-state <= next_state;
+    // ---------------- main FSM ----------------
+    main_fsm u_fsm (
+        .clk         (clk),
+        .rst         (rst),
+        .btn_u       (btn_pulse[0]),
+        .btn_l       (btn_pulse[1]),
+        .btn_r       (btn_pulse[2]),
+        .btn_c       (btn_pulse[3]),
+        .btn_d       (btn_pulse[4]),
+        .timeout     (timeout),
+        .enough      (enough),
+        .has_change  (has_change),
+        .sw_photo    (sw_photo),
+        .state       (state),
+        .add         (add),
+        .refund      (),                 // state already drives LEDs/display
+        .clear       (clear),
+        .package_sel (package_sel),
+        .filter_sel  (),                 // not displayed (outputs are state-only)
+        .timer_start (timer_start),
+        .limit       (limit),
+        .retake_used (),
+        .photo_num   ()
+    );
 
-if (state == SELECT_PKG) begin
-    if (btn_l) package_sel <= 1'b0;
-    else if (btn_r) package_sel <= 1'b1;
-end
+    // ---------------- outputs ----------------
+    led_logic u_led (
+        .state (state),
+        .led   (led)
+    );
 
-if (state == SELECT_FILTER) begin
-    if (btn_l) filter_sel <= 1'b0;
-    else if (btn_r) filter_sel <= 1'b1;
-end
+    seven_seg_driver u_seg (
+        .clk       (clk),
+        .rst       (rst),
+        .state     (state),
+        .dollars   (dollars),
+        .needed    (needed),
+        .change    (change),
+        .secs_left ({1'b0, time_left}),
+        .seg       (seg),
+        .an        (an),
+        .dp        (dp)
+    );
 
-//after each normal photo move onto the next photo number
-//will not do so after the last photo and not after the retake
-if (state == CAPTURE && timeout && !retake_used && photo_num != last_photo)
-    photo_num <= photo_num + 2'd1;
-
-//start the one retake: remember it was used and aim at the chosen photo
-if (go_recapture) begin
-    retake_used <= 1'b1;
-    photo_num   <= sw_photo;
-end
-
-if (clear) begin
-                package_sel <= 1'b0;
-                filter_sel  <= 1'b0;
-                photo_num   <= 2'd1;
-                retake_used <= 1'b0;
-            end
-        end
-    end
-
-assign add    = btn_u && (state == PAYMENT || state == INSUFFICIENT);
-assign refund = (state == REFUND);
-assign clear  = (state == REFUND || state == DONE) && timeout;
-
-assign timer_start = (next_state != state);
-
-
- always @(*) begin
-        case (next_state)
-            PAYMENT, INSUFFICIENT:                   limit = 5'd20;
-            REVIEW:                                  limit = 5'd10;
-            REFUND, COUNTDOWN, PRINT, CHANGE, DONE:  limit = 5'd3;
-            CAPTURE, RECAPTURE:                      limit = 5'd1;
-            default:                                 limit = 5'd0;
-        endcase
-    end
 endmodule
